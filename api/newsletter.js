@@ -51,26 +51,122 @@ async function getPreviouslyFeaturedText() {
         .join(' ');
 }
 
-// Picks 1 hero + up to 6 grid images, preferring posts never featured before.
+// ---- LITURGICAL SEASONS: same calendar and tags as the sdcason.com homepage ----
+// In a season, the hero and the first grid images come from that season's tags.
+// In Ordinary Time the newsletter works exactly as before.
+const SEASONAL_COUNT = 3; // hero + 2 of the 4 grid images
+const SEASONS = {
+    'advent':    { label: 'Advent',        tags: ['advent'] },
+    'christmas': { label: 'Christmas',     tags: ['christmas', 'nativity-paintings', 'nativity-coloring-pages'] },
+    'lent':      { label: 'Lent',          tags: ['lent', 'jesus-passion-paintings', 'jesus-passion-coloring-pages'] },
+    'holy-week': { label: 'Holy Week',     tags: ['holy-week'] },
+    'easter':    { label: 'Easter',        tags: ['easter'] },
+    'pentecost': { label: 'Pentecost',     tags: ['pentecost'] },
+    'ordinary':  { label: 'Ordinary Time', tags: [] }
+};
+// The homepage leaves these out of its seasonal picks too
+const SEASONAL_EXCLUDE = 'tag:-hash-ai-image+tag:-saint-of-the-day+tag:-newsletter+tag:-benedict';
+
+// Today's date in Eastern time, as YYYY-MM-DD
+function easternDate(now = new Date()) {
+    try {
+        const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit'
+        }).formatToParts(now);
+        const get = type => parts.find(p => p.type === type).value;
+        return `${get('year')}-${get('month')}-${get('day')}`;
+    } catch (e) {
+        return now.toISOString().slice(0, 10);
+    }
+}
+
+// Roman Rite (US) calendar, copied from the homepage script
+function d(y, m, day) { return new Date(y, m - 1, day); }
+function addDays(x, n) { const r = new Date(x); r.setDate(r.getDate() + n); return r; }
+function easter(y) {
+    const a = y % 19, b = Math.floor(y / 100), c = y % 100, dd = Math.floor(b / 4), e = b % 4,
+        f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - dd - g + 15) % 30,
+        i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+    return d(y, Math.floor((h + l - 7 * m + 114) / 31), ((h + l - 7 * m + 114) % 31) + 1);
+}
+function seasonFor(ymd) {
+    const [yy, mm, dd] = ymd.split('-').map(Number);
+    const t = d(yy, mm, dd);
+    const y = t.getFullYear(), e = easter(y), xmas = d(y, 12, 25), dow = xmas.getDay();
+    const adventStart = addDays(xmas, -(dow === 0 ? 7 : dow) - 21);
+    const jan2 = d(y, 1, 2), epiphany = addDays(jan2, (7 - jan2.getDay()) % 7);
+    const baptism = epiphany.getDate() >= 7 ? addDays(epiphany, 1) : addDays(epiphany, 7);
+    const pentecost = addDays(e, 49);
+    if (t >= adventStart && t < xmas) return 'advent';
+    if (t >= xmas || t <= baptism) return 'christmas';
+    if (t >= addDays(e, -46) && t < addDays(e, -7)) return 'lent';
+    if (t >= addDays(e, -7) && t < e) return 'holy-week';
+    if (t >= e && t < addDays(pentecost, -6)) return 'easter';
+    if (t <= pentecost && t >= addDays(pentecost, -6)) return 'pentecost';
+    return 'ordinary';
+}
+
+const POST_FILTER = 'status:published+feature_image:-null';
+const POST_FIELDS = 'feature_image,url,title';
+
+// Picks 1 hero + 4 grid images, preferring posts never featured before.
 // Once everything has been featured, the rest are filled from older picks.
-async function pickPosts() {
-    const posts = await api.posts.browse({
-        filter: 'status:published+feature_image:-null',
-        limit: 'all',
-        fields: 'feature_image,url,title'
-    });
-    
+async function pickPosts(season = 'ordinary') {
+    const seasonTags = SEASONS[season].tags;
+    const otherSeasonTags = Object.keys(SEASONS)
+        .filter(key => key !== season)
+        .flatMap(key => SEASONS[key].tags);
+
+    // In a season, leave the other seasons' posts out of the random mix
+    // (no Easter baskets in an Advent email)
+    let posts;
+    if (seasonTags.length) {
+        try {
+            posts = await api.posts.browse({
+                filter: `${POST_FILTER}+tag:-[${otherSeasonTags.join(',')}]`,
+                limit: 'all',
+                fields: POST_FIELDS
+            });
+        } catch (e) {
+            console.error('Could not leave out other seasons, using all posts:', e.message);
+        }
+    }
+    if (!posts || posts.length === 0) {
+        posts = await api.posts.browse({ filter: POST_FILTER, limit: 'all', fields: POST_FIELDS });
+    }
+
     if (!posts || posts.length === 0) {
         throw new Error('No posts with feature images found');
     }
     console.log(`Found ${posts.length} posts with images`);
-    
+
     const featuredText = await getPreviouslyFeaturedText();
-    const unseen = posts.filter(post => !featuredText.includes(post.url));
-    const seen = posts.filter(post => featuredText.includes(post.url));
-    console.log(`${unseen.length} posts not featured in a newsletter yet`);
-    
-    const selected = [...shuffle(unseen), ...shuffle(seen)].slice(0, GRID_SIZE + 1);
+    const freshFirst = list => [
+        ...shuffle(list.filter(post => !featuredText.includes(post.url))),
+        ...shuffle(list.filter(post => featuredText.includes(post.url)))
+    ];
+    console.log(`${posts.filter(post => !featuredText.includes(post.url)).length} posts not featured in a newsletter yet`);
+
+    // This season's posts go first: the hero and the start of the grid.
+    // If anything goes wrong here, the email still goes out with the usual mix.
+    let seasonal = [];
+    if (seasonTags.length) {
+        try {
+            const seasonPosts = await api.posts.browse({
+                filter: `${POST_FILTER}+tag:[${seasonTags.join(',')}]+${SEASONAL_EXCLUDE}`,
+                limit: 'all',
+                fields: POST_FIELDS
+            });
+            seasonal = freshFirst(seasonPosts || []).slice(0, SEASONAL_COUNT);
+            console.log(`${SEASONS[season].label}: ${(seasonPosts || []).length} seasonal posts, using ${seasonal.length}`);
+        } catch (e) {
+            console.error('Seasonal pick failed, using the usual random mix:', e.message);
+        }
+    }
+
+    const picked = new Set(seasonal.map(post => post.url));
+    const rest = freshFirst(posts).filter(post => !picked.has(post.url));
+    const selected = [...seasonal, ...rest].slice(0, GRID_SIZE + 1);
     return { hero: selected[0], grid: selected.slice(1) };
 }
 
@@ -140,8 +236,13 @@ function buildGridHtml(posts) {
     return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">${rows.join('')}</table>`;
 }
 
-async function createWeeklyNewsletter({ draftOnly = false } = {}) {
+async function createWeeklyNewsletter({ draftOnly = false, seasonDate = null } = {}) {
     console.log('Starting createWeeklyNewsletter...');
+    
+    // A preview can pretend to be another date to check a season's picks
+    const today = draftOnly && seasonDate ? seasonDate : easternDate();
+    const season = seasonFor(today);
+    console.log(`Date ${today}: ${SEASONS[season].label}`);
     
     const recent = draftOnly ? null : await findRecentNewsletter();
     if (recent) {
@@ -164,7 +265,7 @@ async function createWeeklyNewsletter({ draftOnly = false } = {}) {
 
     
     // 2. Pick this week's images
-    const { hero, grid } = await pickPosts();
+    const { hero, grid } = await pickPosts(season);
     console.log('Hero:', hero.title);
     grid.forEach(post => console.log('Grid:', post.title));
     const heroTitle = truncate(hero.title, HERO_TITLE_LENGTH);
@@ -248,7 +349,7 @@ async function createWeeklyNewsletter({ draftOnly = false } = {}) {
     // Preview mode: leave the draft in Ghost so you can check it and send yourself a test email
     if (draftOnly) {
         console.log(`Draft only (ID: ${draftPost.id}). Not sending.`);
-        return { draftOnly: true, id: draftPost.id, title: draftPost.title };
+        return { draftOnly: true, id: draftPost.id, title: draftPost.title, season };
     }
     
     // 5. STEP 2: Publish the draft with newsletter tracking parameters to broadcast it
@@ -272,14 +373,18 @@ async function createWeeklyNewsletter({ draftOnly = false } = {}) {
 // Serverless function handler
 module.exports = async (req, res) => {
     try {
-        // Add ?draft=1 to the URL to create a draft without emailing anyone
+        // Add ?draft=1 to the URL to create a draft without emailing anyone.
+        // Add &season-date=2026-12-04 to a draft to preview another date's season.
         const draftOnly = Boolean(req.query && req.query.draft);
-        const result = await createWeeklyNewsletter({ draftOnly });
+        const dateParam = req.query && req.query['season-date'];
+        const seasonDate = typeof dateParam === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateParam) ? dateParam : null;
+        const result = await createWeeklyNewsletter({ draftOnly, seasonDate });
         
         if (result.draftOnly) {
             return res.status(200).json({
                 success: true,
                 message: `Draft created, not sent: ${result.title}`,
+                season: SEASONS[result.season].label,
                 postId: result.id
             });
         }
